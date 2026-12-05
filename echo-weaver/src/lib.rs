@@ -23,6 +23,7 @@ use asr::{
     future::next_tick,
     game_engine::unity::{DictionaryOffsets, mono::Module},
     settings::Gui,
+    time::SignedDuration,
     timer,
     watcher::Watcher,
 };
@@ -114,6 +115,8 @@ struct GameState<'a> {
     active_plinth_pointer: DeepPointer<1>,
     /// Offset of `Value` in ``geode.BlackboardVariable`1``.
     variable_value_offset: u32,
+    /// Pointer to `ScheduleManager.Instance.UnityTImeSinceLoopStarted`.
+    loop_time_pointer: DeepPointer<2>,
 
     loop_count: Watcher<i32>,
     remnant_count: Watcher<i32>,
@@ -128,6 +131,8 @@ struct GameState<'a> {
     game_complete: Watcher<bool>,
     glaive_warping: Watcher<bool>,
     active_plinth: Watcher<u64>,
+    loop_time: Watcher<f32>,
+    past_loop_time: SignedDuration,
 }
 
 /// Subset of leads counted in the UI, taken from `space-game.LeadThreadInfo`.
@@ -359,6 +364,7 @@ impl<'a> GameState<'a> {
             game_manager_class,
             player_controller_class,
             player_data_class,
+            schedule_manager_class,
             time_trial_plinth_class,
             blackboard_class,
             variable_class,
@@ -367,6 +373,7 @@ impl<'a> GameState<'a> {
             space_game_image.wait_get_class(process, &module, "GameManager"),
             space_game_image.wait_get_class(process, &module, "PlayerController"),
             space_game_image.wait_get_class(process, &module, "PlayerData"),
+            space_game_image.wait_get_class(process, &module, "ScheduleManager"),
             space_game_image.wait_get_class(process, &module, "TimeTrialPlinth"),
             geode_image.wait_get_class(process, &module, "geode.Blackboard"),
             geode_image.wait_get_class(process, &module, "geode.BlackboardVariable`1"),
@@ -395,6 +402,9 @@ impl<'a> GameState<'a> {
             remnant_count_offset,
             vestige_count_offset,
             dewdrop_count_offset,
+            schedule_manager_table,
+            schedule_manager_instance_offset,
+            loop_time_offset,
             time_trial_plinth_table,
             time_trial_plinth_instance_offset,
             blackboard_offset,
@@ -423,6 +433,13 @@ impl<'a> GameState<'a> {
                 "totalCollectedHealStrengthPieces"
             ),
             player_data_class.wait_get_field_offset(process, &module, "totalCollectedTimePieces"),
+            schedule_manager_class.wait_get_static_table(process, &module),
+            schedule_manager_class.wait_get_field_offset(process, &module, "Instance"),
+            schedule_manager_class.wait_get_field_offset(
+                process,
+                &module,
+                "UnityTImeSinceLoopStarted"
+            ),
             time_trial_plinth_class.wait_get_static_table(process, &module),
             time_trial_plinth_class.wait_get_field_offset(process, &module, "ActiveInstance"),
             blackboard_class.wait_get_field_offset(process, &module, "blackboard"),
@@ -529,6 +546,14 @@ impl<'a> GameState<'a> {
             ),
             run_data_offsets: None,
             variable_value_offset,
+            loop_time_pointer: DeepPointer::new(
+                schedule_manager_table,
+                pointer_size,
+                &[
+                    schedule_manager_instance_offset as u64,
+                    loop_time_offset as u64,
+                ],
+            ),
             loop_count: Watcher::new(),
             remnant_count: Watcher::new(),
             vestige_count: Watcher::new(),
@@ -542,6 +567,8 @@ impl<'a> GameState<'a> {
             game_complete: Watcher::new(),
             glaive_warping: Watcher::new(),
             active_plinth: Watcher::new(),
+            loop_time: Watcher::new(),
+            past_loop_time: SignedDuration::ZERO,
         }
     }
 
@@ -757,6 +784,7 @@ impl<'a> GameState<'a> {
                 #[cfg(feature = "debug")]
                 asr::print_message("Loop started");
                 timer::start();
+                timer::pause_game_time();
             } else if pair.changed_to(&false) {
                 #[cfg(feature = "debug")]
                 asr::print_message("Loop churned");
@@ -793,24 +821,33 @@ impl<'a> GameState<'a> {
             timer::split();
         }
 
-        // Pause game time while glaive warping to remove load times. As of 1.0.9, this matches how
-        // the game removes load times for plinths.
+        // Track game time. The ScheduleManager tracks elapsed time for the current loop, which we
+        // accumulate across loops. The accumulated time is cleared whenever the timer is reset.
+        if timer::state() == timer::TimerState::NotRunning {
+            self.past_loop_time = SignedDuration::ZERO;
+        }
+        if let Some(pair) = self
+            .loop_time_pointer
+            .deref::<f32>(self.process)
+            .ok()
+            .and_then(|t| self.loop_time.update(Some(t)))
+        {
+            if pair.decreased() {
+                self.past_loop_time += SignedDuration::seconds_f32(pair.old);
+            }
+            timer::set_game_time(self.past_loop_time + SignedDuration::seconds_f32(pair.current));
+        }
+
+        // Check for the start of a glaive warp.
         if let Some(pair) = self
             .glaive_warping
             .update(self.glaive_warping_pointer.deref::<bool>(self.process).ok())
+            && pair.changed_to(&true)
+            && settings.warp
         {
-            if pair.changed_to(&true) {
-                #[cfg(feature = "debug")]
-                asr::print_message("Pausing game time for glaive warp");
-                timer::pause_game_time();
-                if settings.warp {
-                    timer::split();
-                }
-            } else if pair.changed_to(&false) {
-                #[cfg(feature = "debug")]
-                asr::print_message("Resuming game time after glaive warp");
-                timer::resume_game_time();
-            }
+            #[cfg(feature = "debug")]
+            asr::print_message("Glaive warp started");
+            timer::split();
         }
 
         // Check for power being routed to the colony (pumphouse complete).
